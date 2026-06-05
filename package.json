@@ -1,0 +1,36 @@
+{
+  "name": "omnichannel-platform",
+  "version": "1.0.0",
+  "private": true,
+  "workspaces": [
+    "apps/api-gateway",
+    "apps/auth-service",
+    "apps/customer-service",
+    "apps/order-service",
+    "apps/cart-service",
+    "apps/notification-service",
+    "packages/shared-types",
+    "packages/kafka-client",
+    "packages/observability"
+  ],
+  "scripts": {
+    "build": "npm run build --workspaces --if-present",
+    "test": "npm run test --workspaces --if-present",
+    "lint": "npm run lint --workspaces --if-present",
+    "db:migrate": "npm run migration:run --workspace=apps/customer-service && npm run migration:run --workspace=apps/order-service",
+    "docker:build": "docker-compose build",
+    "docker:up": "docker-compose up -d",
+    "docker:down": "docker-compose down"
+  },
+  "devDependencies": {
+    "@typescript-eslint/eslint-plugin": "^7.0.0",
+    "@typescript-eslint/parser": "^7.0.0",
+    "eslint": "^8.57.0",
+    "prettier": "^3.2.0",
+    "typescript": "^5.4.0"
+  },
+  "engines": {
+    "node": ">=20.0.0",
+    "npm": ">=10.0.0"
+  }
+}
