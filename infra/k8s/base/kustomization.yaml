@@ -1,0 +1,16 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+namespace: commerce
+
+resources:
+  - customer-service.yaml
+
+configMapGenerator:
+  - name: kafka-config
+    literals:
+      - brokers=kafka:29092
+
+commonLabels:
+  managed-by: kustomize
+  project: omnichannel-platform
