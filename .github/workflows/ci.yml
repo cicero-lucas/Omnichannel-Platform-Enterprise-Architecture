@@ -1,0 +1,234 @@
+name: CI/CD Pipeline
+
+on:
+  push:
+    branches: [main, develop]
+  pull_request:
+    branches: [main]
+
+env:
+  AWS_REGION: us-east-1
+  ECR_REGISTRY: ${{ secrets.AWS_ACCOUNT_ID }}.dkr.ecr.us-east-1.amazonaws.com
+
+jobs:
+  # ─── Lint & Test ────────────────────────────────────────────────────────────
+  test-node:
+    name: Test Node.js Services
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        service: [api-gateway, auth-service, customer-service, order-service, cart-service, notification-service]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+
+      - run: npm ci
+
+      - name: Lint
+        run: npm run lint --workspace=apps/${{ matrix.service }}
+
+      - name: Unit Tests
+        run: npm run test --workspace=apps/${{ matrix.service }} -- --coverage
+
+      - name: Upload Coverage
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-${{ matrix.service }}
+          path: apps/${{ matrix.service }}/coverage/
+
+  test-python:
+    name: Test Python Services
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        service: [recommendation-engine, analytics-service, fraud-detection, forecast-service, etl-pipeline]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+
+      - name: Install dependencies
+        run: pip install -r apps/${{ matrix.service }}/requirements.txt
+
+      - name: Lint (ruff)
+        run: pip install ruff && ruff check apps/${{ matrix.service }}/src/
+
+      - name: Tests (pytest)
+        run: |
+          pip install pytest pytest-cov pytest-asyncio
+          pytest apps/${{ matrix.service }}/tests/ --cov=apps/${{ matrix.service }}/src --cov-report=xml
+
+  # ─── SonarQube ──────────────────────────────────────────────────────────────
+  sonarqube:
+    name: SonarQube Analysis
+    runs-on: ubuntu-latest
+    needs: [test-node, test-python]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Download all coverage reports
+        uses: actions/download-artifact@v4
+
+      - name: SonarQube Scan
+        uses: SonarSource/sonarqube-scan-action@master
+        env:
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+          SONAR_HOST_URL: ${{ secrets.SONAR_HOST_URL }}
+
+  # ─── Security Scan ──────────────────────────────────────────────────────────
+  security:
+    name: Security Scan
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Run Trivy vulnerability scanner
+        uses: aquasecurity/trivy-action@master
+        with:
+          scan-type: 'fs'
+          scan-ref: '.'
+          format: 'sarif'
+          output: 'trivy-results.sarif'
+          severity: 'CRITICAL,HIGH'
+
+      - name: Upload Trivy results to GitHub Security
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: 'trivy-results.sarif'
+
+      - name: OWASP Dependency Check
+        uses: dependency-check/Dependency-Check_Action@main
+        with:
+          project: 'omnichannel-platform'
+          path: '.'
+          format: 'HTML'
+
+  # ─── Build & Push Docker ────────────────────────────────────────────────────
+  build:
+    name: Build & Push — ${{ matrix.service }}
+    runs-on: ubuntu-latest
+    needs: [sonarqube, security]
+    if: github.ref == 'refs/heads/main'
+    strategy:
+      matrix:
+        include:
+          - service: api-gateway
+            dockerfile: apps/api-gateway/Dockerfile
+          - service: customer-service
+            dockerfile: apps/customer-service/Dockerfile
+          - service: order-service
+            dockerfile: apps/order-service/Dockerfile
+          - service: recommendation-engine
+            dockerfile: apps/recommendation-engine/Dockerfile
+          - service: fraud-detection
+            dockerfile: apps/fraud-detection/Dockerfile
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Login to ECR
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Build and push
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          file: ${{ matrix.dockerfile }}
+          push: true
+          tags: |
+            ${{ env.ECR_REGISTRY }}/${{ matrix.service }}:${{ github.sha }}
+            ${{ env.ECR_REGISTRY }}/${{ matrix.service }}:latest
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  # ─── Deploy to EKS ──────────────────────────────────────────────────────────
+  deploy-staging:
+    name: Deploy to Staging
+    runs-on: ubuntu-latest
+    needs: [build]
+    environment: staging
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Update kubeconfig
+        run: aws eks update-kubeconfig --name omnichannel-staging --region ${{ env.AWS_REGION }}
+
+      - name: Deploy with Kustomize
+        run: |
+          cd infra/k8s/overlays/staging
+          kustomize edit set image customer-service=${{ env.ECR_REGISTRY }}/customer-service:${{ github.sha }}
+          kubectl apply -k .
+          kubectl rollout status deployment/customer-service -n commerce --timeout=300s
+
+  deploy-production:
+    name: Deploy to Production (Blue/Green)
+    runs-on: ubuntu-latest
+    needs: [deploy-staging]
+    environment: production
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_PROD_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Update kubeconfig
+        run: aws eks update-kubeconfig --name omnichannel-production --region ${{ env.AWS_REGION }}
+
+      - name: Blue/Green Deploy
+        run: |
+          # Atualiza imagem no deployment green
+          kubectl set image deployment/customer-service-green \
+            customer-service=${{ env.ECR_REGISTRY }}/customer-service:${{ github.sha }} \
+            -n commerce
+
+          # Aguarda rollout
+          kubectl rollout status deployment/customer-service-green -n commerce --timeout=600s
+
+          # Smoke test no green
+          kubectl run smoke-test --image=curlimages/curl --restart=Never --rm -it \
+            -- curl -f http://customer-service-green/health
+
+          # Troca tráfego: blue → green
+          kubectl patch service customer-service -n commerce \
+            -p '{"spec":{"selector":{"slot":"green"}}}'
+
+          echo "Blue/Green switch completed successfully"
+
+      - name: Rollback on failure
+        if: failure()
+        run: |
+          kubectl patch service customer-service -n commerce \
+            -p '{"spec":{"selector":{"slot":"blue"}}}'
+          echo "Rolled back to blue slot"
